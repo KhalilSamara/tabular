@@ -544,13 +544,6 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
           </div>
           <p class="note err" id="minErr" hidden></p>
         </div>
-        <div class="field">
-          <label id="thrReqLabel">Requests counted</label>
-          <div class="seg" role="radiogroup" aria-labelledby="thrReqLabel" id="thrReqSeg">
-            <button type="button" role="radio" data-v="kept">After exclusions</button>
-            <button type="button" role="radio" data-v="all">All</button>
-          </div>
-        </div>
       </section>
 
       <section class="sec">
@@ -578,6 +571,10 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
         <h2 class="sec-h"><span>All-runs table</span></h2>
         <div class="checks" id="matrixCols" role="group" aria-label="All-runs table columns"></div>
         <p class="note err" id="matrixErr" hidden>Keep at least one column</p>
+      </section>
+      <section class="sec">
+        <h2 class="sec-h"><span>Error table</span></h2>
+        <div class="checks"><label class="check"><input type="checkbox" id="excludedRow">Test Data Errors row</label></div>
       </section>
       <section class="sec">
         <h2 class="sec-h"><span>Breakdown workbook</span></h2>
@@ -651,20 +648,21 @@ __def("core/tables.js", function (exports, __req) {
 //   rename         Map raw error type -> display name (applies to all runs)
 //   durationMode   'measured' | 'set'
 //   setSeconds     duration used when durationMode is 'set'
-//   timesMode      'kept' (default): ART and percentiles from what is left after exclusions
+//   timesMode      'kept' (default): ART and percentiles leave out the excluded requests and
+//                  the transactions that failed only because of them
 //                  'jmeter': ART and percentiles from every row, exactly as JMeter's HTML
-//                  report; counts still follow the exclusions (added in 1.1.0)
-//   throughputRequests  'kept' (default): kept requests / duration
-//                       'all': every request before exclusions / duration (1.1.0)
+//                  report (added in 1.1.0)
 //   percentileWindow    'jmeter' times only: percentiles from the last N samples of each
 //                       label in file order, as JMeter's report generator does
 //                       (jmeter.reportgenerator.statistic_window, default 20000). The mean
 //                       always uses every sample (1.2.0)
 //
-// Exclusion (decided 2026-10-17): an excluded request leaves every count. A transaction
-// is removed from the counts when it failed and every failing request inside it is excluded.
-// In 'jmeter' times mode a label whose transactions were all removed stays, with 0 passed
-// and 0 errors and JMeter's times; in 'kept' mode it drops out.
+// Exclusion (decided 2026-12-17, replaces the 2026-10-17 "removed" rule): an excluded error
+// is counted as passed. Total requests = passed + failed + excluded (every request), so
+// counts match JMeter; errors, error % and passed % use only the kept failures; throughput
+// uses every request. A failed transaction whose failing requests are all excluded is counted
+// as passed; if it also has a kept failure it stays failed. Counts are the same in both
+// times modes; only the times differ.
 const { percentile, naturalCompare, NUMBERED_LABEL } = __req("core/stats.js");
 
 const JMETER_PERCENTILE_WINDOW = 20000;
@@ -714,8 +712,8 @@ function runView(run, runId, opts) {
 
   const jmeterTimes = opts.timesMode === 'jmeter';
 
-  // Requests after exclusions.
-  let requests = 0, errors = 0;
+  // Every request counts; excluded failures count as passed.
+  let requests = 0, errors = 0, excludedCount = 0;
   const failChildren = new Int32Array(nTx);   // failing requests per transaction
   const failExcluded = new Int32Array(nTx);   // of which excluded
   const errCounts = new Map();                // display type -> count
@@ -731,6 +729,7 @@ function runView(run, runId, opts) {
       const k = pairKey(rawType, api);
       const x = excludedList.get(k);
       if (x) x.count++; else excludedList.set(k, { type: rawType, api, count: 1 });
+      requests++; excludedCount++;
       continue;
     }
     requests++; errors++;
@@ -738,33 +737,30 @@ function runView(run, runId, opts) {
     errCounts.set(name, (errCounts.get(name) || 0) + 1);
   }
 
-  // Transactions: counts after exclusions; times from the kept rows, or from every row.
+  // Transactions: every execution counts; one that failed only through excluded requests
+  // counts as passed. Times: every row ('jmeter') or without those transactions ('kept').
   const byLabel = new Map();
-  let removedTx = 0;
+  let passedTx = 0;
   for (let t = 0; t < nTx; t++) {
     const ok = tx.ok[t];
-    const removed = !ok && failChildren[t] > 0 && failExcluded[t] === failChildren[t];
-    if (removed) removedTx++;
-    if (removed && !jmeterTimes) continue;
+    const flipped = !ok && failChildren[t] > 0 && failExcluded[t] === failChildren[t];
+    if (flipped) passedTx++;
     const id = tx.label[t];
     let s = byLabel.get(id);
     if (!s) { s = { passed: 0, errors: 0, kept: [], all: [] }; byLabel.set(id, s); }
     s.all.push(tx.elapsed[t]);
-    if (removed) continue;
-    if (ok) s.passed++; else s.errors++;
-    s.kept.push(tx.elapsed[t]);
+    if (ok || flipped) s.passed++; else s.errors++;
+    if (!flipped) s.kept.push(tx.elapsed[t]);
   }
   const rows = [...byLabel.entries()].map(([id, s]) => ({
     label: run.labels[id],
     passed: s.passed,
     errors: s.errors,
-    count: s.kept.length,
+    count: s.passed + s.errors,
     ...(jmeterTimes ? timeStats(s.all, windowOf(opts)) : timeStats(s.kept))
   })).sort((a, b) => naturalCompare(a.label, b.label));
 
   const duration = opts.durationMode === 'set' ? opts.setSeconds : run.measuredSec;
-  const requestsAll = req.ok.length;
-  const thrRequests = opts.throughputRequests === 'all' ? requestsAll : requests;
   const errorRows = [...errCounts.entries()]
     .map(([type, count]) => ({ type, count, pct: requests ? (count / requests) * 100 : 0 }))
     .sort((a, b) => b.count - a.count || naturalCompare(a.type, b.type));
@@ -775,12 +771,12 @@ function runView(run, runId, opts) {
     requests,
     errors,
     passedPct: requests ? ((requests - errors) / requests) * 100 : 0,
-    requestsAll,
-    throughput: duration > 0 ? thrRequests / duration : NaN,
+    excludedCount,
+    throughput: duration > 0 ? requests / duration : NaN,
     durationSec: duration,
     transactions: rows,
     errorRows,
-    removedTx,
+    passedTx,
     excluded: [...excludedList.values()]
   };
 }
@@ -824,8 +820,8 @@ function defaultSetMinutes(runs) {
 // ---- breakdown (one row per API) -----------------------------------------------------
 // Every HTTP request label of one run after exclusions, slowest average first.
 // Times include failed samples, as in JMeter's HTML report statistics.
-// opts.timesMode as in computeTables: 'kept' (default) or 'jmeter' (times from every sample;
-// an API whose samples were all excluded stays with 0 passed and 0 errors).
+// Excluded errors count as passed (as in computeTables). opts.timesMode as in computeTables:
+// 'kept' (default) leaves the excluded samples out of the times; 'jmeter' uses every sample.
 function apiBreakdown(run, runId, opts = {}) {
   const excluded = opts.excluded || new Set();
   const jmeterTimes = opts.timesMode === 'jmeter';
@@ -834,17 +830,15 @@ function apiBreakdown(run, runId, opts = {}) {
   for (let i = 0; i < req.ok.length; i++) {
     const ok = req.ok[i];
     const isExcluded = !ok && excluded.has(exclusionKey(runId, run.errorTypes[req.type[i]], run.labels[req.label[i]]));
-    if (isExcluded && !jmeterTimes) continue;
     const id = req.label[i];
     let s = by.get(id);
     if (!s) { s = { passed: 0, errors: 0, kept: [], all: [] }; by.set(id, s); }
     s.all.push(req.elapsed[i]);
-    if (isExcluded) continue;
-    if (ok) s.passed++; else s.errors++;
-    s.kept.push(req.elapsed[i]);
+    if (ok || isExcluded) s.passed++; else s.errors++;
+    if (!isExcluded) s.kept.push(req.elapsed[i]);
   }
   return [...by.entries()].map(([id, s]) => ({
-    label: run.labels[id], passed: s.passed, errors: s.errors, count: s.kept.length,
+    label: run.labels[id], passed: s.passed, errors: s.errors, count: s.passed + s.errors,
     ...(jmeterTimes ? timeStats(s.all, windowOf(opts)) : timeStats(s.kept))
   })).sort((a, b) => b.art - a.art || naturalCompare(a.label, b.label));
 }
@@ -978,10 +972,14 @@ function detailTable(view, runLabel, keys = DEFAULT_DETAIL_COLS, top = null) {
   return { id: 'detail-' + view.runId, title: `Average Response Time (${runLabel})`, sheet: `ART ${runLabel}`, rows };
 }
 
-function errorTable(view, runLabel) {
-  if (!view.errorRows.length) return null;
+// excludedRow: adds "Test Data Errors" with the excluded count (percentage N/A, as the
+// client reports show it); excluded errors are counted as passed, so they have no error %.
+function errorTable(view, runLabel, excludedRow = false) {
+  const showExcl = excludedRow && view.excludedCount > 0;
+  if (!view.errorRows.length && !showExcl) return null;
   const rows = [[head('Error Type'), head('Error Percentage'), head('Error Count')]];
   for (const e of view.errorRows) rows.push([label(e.type), num(e.pct, 'pct2'), num(e.count, 'int')]);
+  if (showExcl) rows.push([label('Test Data Errors'), num(NaN), num(view.excludedCount, 'int')]);
   return { id: 'errors-' + view.runId, title: `Error Readings (${runLabel})`, sheet: `Errors ${runLabel}`, rows };
 }
 
@@ -1834,9 +1832,9 @@ function runWindow(startMs, endMs) {
 }
 
 // ---- workbook --------------------------------------------------------------------------------
-// runs: [{ label, start, end, apis, errors, transactions, excluded, removedTx }] in display
+// runs: [{ label, start, end, apis, errors, transactions, excluded, passedTx }] in display
 //   order, where label is "50 vUsers", apis comes from apiBreakdown(), errors from
-//   errorDetails(), and transactions, excluded and removedTx from the run's view.
+//   errorDetails(), and transactions, excluded and passedTx from the run's view.
 // options: { style, transactions: boolean, detailCols, exclusions: boolean }
 // Returns { name, bytes, sheets }.
 function buildBreakdown(runs, { style, transactions = false, detailCols = DEFAULT_DETAIL_COLS, exclusions = false } = {}) {
@@ -1944,7 +1942,7 @@ function buildBreakdown(runs, { style, transactions = false, detailCols = DEFAUL
     const withExcluded = runs.filter(r => r.excluded && r.excluded.length);
     if (withExcluded.length) errorSheet(EXCLUDED_SHEET, withExcluded.map(r => ({
       ...r, groups: groupExcluded(r.excluded),
-      footer: [['Requests removed', r.excluded.reduce((a, e) => a + e.count, 0)], ['Transactions removed', r.removedTx || 0]]
+      footer: [['Requests counted as passed', r.excluded.reduce((a, e) => a + e.count, 0)], ['Transactions counted as passed', r.passedTx || 0]]
     })));
   }
 
@@ -2121,7 +2119,7 @@ const UI_KEY = 'tabular.ui.v1';
 function loadUi() { try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch { return {}; } }
 function saveUi() { try { localStorage.setItem(UI_KEY, JSON.stringify({ errColWidth: state.errColWidth })); } catch { /* ignore */ } }
 const PREFS_KEY = 'tabular.prefs.v1';
-const DEFAULT_PREFS = () => ({ durationMode: 'set', detailCols: [...DEFAULT_DETAIL_COLS], matrixCols: [...DEFAULT_MATRIX_COLS], breakdownTx: false, breakdownExcl: true, detailRows: 'all', topN: 10, timesMode: 'jmeter', thrRequests: 'kept', pctWindow: 20000 });
+const DEFAULT_PREFS = () => ({ durationMode: 'set', detailCols: [...DEFAULT_DETAIL_COLS], matrixCols: [...DEFAULT_MATRIX_COLS], breakdownTx: false, breakdownExcl: true, detailRows: 'all', topN: 10, timesMode: 'jmeter', excludedRow: true, pctWindow: 20000 });
 const WINDOW_MAX = 100000000;
 const validWindow = n => Number.isInteger(n) && n >= 1 && n <= WINDOW_MAX;
 const TOP_MAX = 999;
@@ -2140,13 +2138,13 @@ function loadPrefs() {
       detailRows: p.detailRows === 'top' ? 'top' : 'all',
       topN: validTop(p.topN) ? p.topN : d.topN,
       timesMode: p.timesMode === 'kept' ? 'kept' : 'jmeter',
-      thrRequests: p.thrRequests === 'all' ? 'all' : 'kept',
+      excludedRow: p.excludedRow !== false,
       pctWindow: validWindow(p.pctWindow) ? p.pctWindow : d.pctWindow
     };
   } catch { return d; }
 }
 function savePrefs() {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ durationMode: state.durationMode, detailCols: state.detailCols, matrixCols: state.matrixCols, breakdownTx: state.breakdownTx, breakdownExcl: state.breakdownExcl, detailRows: state.detailRows, topN: state.topN, timesMode: state.timesMode, thrRequests: state.thrRequests, pctWindow: state.pctWindow })); } catch { /* ignore */ }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ durationMode: state.durationMode, detailCols: state.detailCols, matrixCols: state.matrixCols, breakdownTx: state.breakdownTx, breakdownExcl: state.breakdownExcl, detailRows: state.detailRows, topN: state.topN, timesMode: state.timesMode, excludedRow: state.excludedRow, pctWindow: state.pctWindow })); } catch { /* ignore */ }
 }
 function saveStyle() { try { localStorage.setItem(STYLE_KEY, JSON.stringify(state.style)); } catch { /* ignore */ } }
 
@@ -2194,7 +2192,7 @@ function compute() {
   const list = readyRuns();
   if (!list.length) return null;
   const labels = runLabels(list);
-  const base = { durationMode: state.durationMode, setSeconds: setMinutes(list) * 60, timesMode: state.timesMode, throughputRequests: state.thrRequests, percentileWindow: state.pctWindow };
+  const base = { durationMode: state.durationMode, setSeconds: setMinutes(list) * 60, timesMode: state.timesMode, percentileWindow: state.pctWindow };
   const input = list.map(r => ({ id: r.id, run: r.run, vUsers: r.vUsers }));
   const result = computeTables(input, { ...base, excluded: state.excluded, rename: state.rename });
   const before = computeTables(input, base);
@@ -2202,7 +2200,7 @@ function compute() {
   if (result.matrix.length) tables.push(matrixTable(result, labels, state.matrixCols));
   const top = state.detailRows === 'top' ? state.topN : null;
   result.views.forEach((v, i) => { if (v.transactions.length) tables.push(detailTable(v, labels[i], state.detailCols, top)); });
-  result.views.forEach((v, i) => { const t = errorTable(v, labels[i]); if (t) tables.push(t); });
+  result.views.forEach((v, i) => { const t = errorTable(v, labels[i], state.excludedRow); if (t) tables.push(t); });
   return { list, labels, result, before, tables };
 }
 
@@ -2293,7 +2291,6 @@ function setSeg(el, value) {
 
 function renderThroughput() {
   setSeg($('durSeg'), state.durationMode);
-  setSeg($('thrReqSeg'), state.thrRequests);
   setSeg($('timesSeg'), state.timesMode);
   $('windowField').hidden = state.timesMode !== 'jmeter';
   if (document.activeElement !== $('pctWindow')) $('pctWindow').value = state.pctWindow;
@@ -2312,6 +2309,7 @@ function renderRows() {
 function renderCols() {
   $('breakdownTx').checked = state.breakdownTx;
   $('breakdownExcl').checked = state.breakdownExcl;
+  $('excludedRow').checked = state.excludedRow;
   renderRows();
   for (const [id, key] of [['detailCols', 'detailCols'], ['matrixCols', 'matrixCols']]) {
     $(id).innerHTML = COLUMNS.map(c =>
@@ -2408,7 +2406,6 @@ function renderMeta() {
   if (state.detailRows === 'top') parts.push(`<span>top <span class="n">${state.topN}</span> per run</span>`);
   parts.push(`<span>${state.timesMode === 'jmeter' ? 'times as JMeter' : 'times after exclusions'}</span>`);
   if (state.timesMode === 'jmeter' && state.pctWindow !== DEFAULT_PREFS().pctWindow) parts.push(`<span>percentile window <span class="n">${fmt.int(state.pctWindow)}</span></span>`);
-  if (state.thrRequests === 'all') parts.push('<span>throughput from all requests</span>');
   if (excludedN) parts.push(`<span><span class="n">${fmt.int(excludedN)}</span> excluded</span>`);
   if (result.unnumbered.length) parts.push(`<span class="flag" title="${esc(result.unnumbered.join('\n'))}">order not guaranteed: ${result.unnumbered.length} unnumbered</span>`);
   const noTx = current.labels.filter((l, i) => !result.views[i].transactions.length);
@@ -2675,7 +2672,7 @@ function breakdownRuns() {
     label: current.labels[i], start: r.run.start, end: r.run.end,
     apis: apiBreakdown(r.run, r.id, opts), errors: errorDetails(r.run, r.id, opts),
     transactions: current.result.views[i].transactions,
-    excluded: current.result.views[i].excluded, removedTx: current.result.views[i].removedTx
+    excluded: current.result.views[i].excluded, passedTx: current.result.views[i].passedTx
   }));
 }
 function breakdownName() {
@@ -2720,6 +2717,7 @@ function wire() {
   $('drawer').addEventListener('change', e => {
     if (e.target.id === 'breakdownTx') { state.breakdownTx = e.target.checked; savePrefs(); renderBreakdownName(); return; }
     if (e.target.id === 'breakdownExcl') { state.breakdownExcl = e.target.checked; savePrefs(); return; }
+    if (e.target.id === 'excludedRow') { state.excludedRow = e.target.checked; savePrefs(); renderOutput(); return; }
     const key = e.target.dataset.cols;
     if (!key) return;
     const chosen = [...$(key).querySelectorAll('input:checked')].map(i => i.value);
@@ -2792,11 +2790,6 @@ function wire() {
     const i = all.indexOf(b), next = all[(i + (e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? all.length - 1 : 1)) % all.length];
     e.preventDefault(); next.focus(); next.click();
   });
-  $('thrReqSeg').onclick = e => {
-    const v = e.target.closest('button')?.dataset.v;
-    if (!v) return;
-    state.thrRequests = v; savePrefs(); renderThroughput(); renderOutput();
-  };
   $('durSeg').onclick = e => {
     const v = e.target.closest('button')?.dataset.v;
     if (!v) return;
