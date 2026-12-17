@@ -234,6 +234,15 @@ input.bad { border-color: var(--err); }
 .run .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .1s; }
 .runs .none { color: var(--text-3); font-size: var(--fs-2); }
 
+/* Summary rows (business counts) */
+.biz { display: flex; flex-direction: column; }
+.bizrow { padding: 8px 0; border-bottom: 1px solid var(--sep); }
+.bizrow:first-child { padding-top: 0; }
+.bizrow .top { display: flex; gap: 4px; align-items: center; }
+.bizrow select { width: 100%; margin-top: 4px; font-family: var(--mono); font-size: var(--fs-2); }
+.bizrow.off select, .bizrow.off input { color: var(--text-3); }
+.addrow { margin-top: 8px; }
+
 /* Settings drawer */
 .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .45); z-index: 20; }
 .drawer {
@@ -413,6 +422,12 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
         <h2 class="sec-h"><span>Runs</span></h2>
         <div id="runs" class="runs"></div>
         <p class="note err" id="runsNote" hidden></p>
+      </section>
+
+      <section class="sec">
+        <h2 class="sec-h"><span>Summary rows</span></h2>
+        <div id="bizRows" class="biz"></div>
+        <button type="button" class="btn ghost addrow" id="bizAdd">Add row</button>
       </section>
 
       <section class="sec">
@@ -863,6 +878,26 @@ function errorDetails(run, runId, opts = {}) {
   })).sort((a, b) => b.count - a.count || naturalCompare(a.type, b.type));
 }
 
+// Passed samples of one HTTP request label in a run: real passes only. An excluded error is
+// not a success here (decided 2026-12-17), unlike the request totals. 0 if the label is absent.
+function apiPassed(run, api) {
+  const id = run.labels.indexOf(api);
+  if (id < 0) return 0;
+  const { req } = run;
+  let n = 0;
+  for (let i = 0; i < req.label.length; i++) if (req.label[i] === id && req.ok[i]) n++;
+  return n;
+}
+
+// Every HTTP request label (sub-results left out) of the given runs, in natural order.
+function apiLabels(runs) {
+  const set = new Set();
+  for (const run of runs) for (const id of new Set(run.req.label)) set.add(run.labels[id]);
+  return [...set].sort(naturalCompare);
+}
+
+exports.apiPassed = apiPassed;
+exports.apiLabels = apiLabels;
 exports.JMETER_PERCENTILE_WINDOW = JMETER_PERCENTILE_WINDOW;
 exports.exclusionKey = exclusionKey;
 exports.errorGroups = errorGroups;
@@ -911,7 +946,9 @@ const num = (n, f) => Number.isFinite(n)
 // ---- table models -------------------------------------------------------------------
 // runLabels: display label per view, e.g. "50 vUsers" or "1000 vUsers (1st)"
 
-function summaryTable(views, runLabels) {
+// extra: [{ name, values: [count per view] }], rows placed after Total Number of Requests,
+// e.g. "Successful Renewals" = passed count of one API (as in the client reports).
+function summaryTable(views, runLabels, extra = []) {
   return {
     id: 'summary',
     title: 'Number of Requests',
@@ -919,6 +956,7 @@ function summaryTable(views, runLabels) {
     rows: [
       [head('Number of Concurrent Users'), ...runLabels.map(l => head(l))],
       [label('Total Number of Requests'), ...views.map(v => num(v.requests, 'int'))],
+      ...extra.map(x => [label(x.name), ...x.values.map(n => num(n, 'int'))]),
       [label('Percent of Passed Requests'), ...views.map(v => num(v.passedPct, 'pct2'))],
       [label('Throughput (Request/s)'), ...views.map(v => num(v.throughput, 'd1'))]
     ]
@@ -2095,7 +2133,7 @@ exports.icon = icon;
 exports.LOGO = LOGO;
 });
 __def("ui/app.js", function (exports, __req) {
-const { computeTables, errorGroups, exclusionKey, defaultSetMinutes, apiBreakdown, errorDetails } = __req("core/tables.js");
+const { computeTables, errorGroups, exclusionKey, defaultSetMinutes, apiBreakdown, errorDetails, apiPassed, apiLabels } = __req("core/tables.js");
 const { PRESETS, COLUMNS, DEFAULT_DETAIL_COLS, DEFAULT_MATRIX_COLS, summaryTable, matrixTable, detailTable, errorTable, tableHtml, tableTsv, headingHtml, fmt } = __req("core/table-html.js");
 const { parseInBackground, filesFromDrop, filesFromPicker, screen } = __req("ui/loader.js");
 const { copyRich } = __req("ui/clipboard.js");
@@ -2165,6 +2203,19 @@ function loadPrefs() {
 function savePrefs() {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify({ durationMode: state.durationMode, detailCols: state.detailCols, matrixCols: state.matrixCols, breakdownTx: state.breakdownTx, breakdownExcl: state.breakdownExcl, detailRows: state.detailRows, topN: state.topN, timesMode: state.timesMode, excludedRow: state.excludedRow, pctWindow: state.pctWindow })); } catch { /* ignore */ }
 }
+// Summary rows: [{ name, api }], remembered in this browser by API label.
+const BIZ_KEY = 'tabular.summaryRows.v1';
+const BIZ_MAX = 20, BIZ_NAME_MAX = 80;
+function loadBiz() {
+  try {
+    const a = JSON.parse(localStorage.getItem(BIZ_KEY));
+    if (!Array.isArray(a)) return [];
+    return a.filter(x => x && typeof x.name === 'string' && typeof x.api === 'string')
+      .slice(0, BIZ_MAX).map(x => ({ name: x.name.slice(0, BIZ_NAME_MAX), api: x.api }));
+  } catch { return []; }
+}
+function saveBiz() { try { localStorage.setItem(BIZ_KEY, JSON.stringify(state.biz)); } catch { /* ignore */ } }
+
 function saveStyle() { try { localStorage.setItem(STYLE_KEY, JSON.stringify(state.style)); } catch { /* ignore */ } }
 
 const state = {
@@ -2172,6 +2223,7 @@ const state = {
   skipped: [],
   ...loadPrefs(),       // durationMode, detailCols, matrixCols, breakdownTx, detailRows, topN (persisted)
   setMinutes: null,    // null = automatic default
+  biz: loadBiz(),       // summary rows (persisted)
   style: loadStyle(),   // { theme, head, font, size }
   themes: loadThemes(), // every theme, in list order (Gold, Navy, Teal on first run)
   themeEdit: null,      // null | { index } (index -1 = new)
@@ -2215,7 +2267,10 @@ function compute() {
   const input = list.map(r => ({ id: r.id, run: r.run, vUsers: r.vUsers }));
   const result = computeTables(input, { ...base, excluded: state.excluded, rename: state.rename });
   const before = computeTables(input, base);
-  const tables = [summaryTable(result.views, labels)];
+  const apis = new Set(apiLabels(list.map(r => r.run)));
+  const extra = state.biz.filter(b => b.name.trim() && apis.has(b.api))
+    .map(b => ({ name: b.name.trim(), values: list.map(r => apiPassed(r.run, b.api)) }));
+  const tables = [summaryTable(result.views, labels, extra)];
   if (result.matrix.length) tables.push(matrixTable(result, labels, state.matrixCols));
   const top = state.detailRows === 'top' ? state.topN : null;
   result.views.forEach((v, i) => { if (v.transactions.length) tables.push(detailTable(v, labels[i], state.detailCols, top)); });
@@ -2294,6 +2349,35 @@ function renderRuns() {
     note.textContent = `Skipped ${state.skipped.length} CSV that are not JMeter results: ${state.skipped.join(', ')}`;
   } else note.hidden = true;
   renderThroughput();
+  renderBiz();
+}
+
+// API option text: path without scheme and host; long paths keep their end.
+function apiText(api) {
+  const t = api.replace(/^[a-z]+:\/\/[^/]+/i, '') || api;
+  return t.length > 38 ? '…' + t.slice(-37) : t;
+}
+function bizNote(b, apis) {
+  if (!b.name.trim() && b.api) return 'Name is required';
+  if (b.name.trim() && !b.api) return 'Choose an API';
+  if (b.api && apis.size && !apis.has(b.api)) return 'API not in the loaded runs';
+  return '';
+}
+function renderBiz() {
+  const apis = new Set(apiLabels(readyRuns().map(r => r.run)));
+  $('bizRows').innerHTML = state.biz.map((b, i) => {
+    const opts = [...apis];
+    if (b.api && !apis.has(b.api)) opts.unshift(b.api);
+    const note = bizNote(b, apis);
+    const off = b.api && apis.size && !apis.has(b.api);
+    return `<div class="bizrow${off ? ' off' : ''}" data-i="${i}"><div class="top">` +
+      `<input data-bname="${i}" value="${esc(b.name)}" maxlength="${BIZ_NAME_MAX}" autocomplete="off" spellcheck="false" aria-label="Row ${i + 1} name"${note === 'Name is required' ? ' class="bad"' : ''}>` +
+      `<button type="button" class="icon-btn" data-bdel="${i}" aria-label="Remove row ${i + 1}">${icon.x(14)}</button></div>` +
+      `<select data-bapi="${i}" aria-label="Row ${i + 1} API" title="${esc(b.api)}"><option value=""></option>` +
+      opts.map(a => `<option value="${esc(a)}"${a === b.api ? ' selected' : ''} title="${esc(a)}">${esc(apiText(a))}</option>`).join('') +
+      `</select><p class="note${off ? '' : ' err'}" data-bnote="${i}"${note ? '' : ' hidden'}>${esc(note)}</p></div>`;
+  }).join('');
+  $('bizAdd').disabled = state.biz.length >= BIZ_MAX;
 }
 
 function updateProgress(entry) {
@@ -2752,6 +2836,35 @@ function wire() {
     state.setMinutes = null;
     savePrefs(); renderCols(); renderThroughput(); renderOutput();
   };
+
+  $('bizAdd').onclick = () => {
+    if (state.biz.length >= BIZ_MAX) return;
+    state.biz.push({ name: '', api: '' }); saveBiz(); renderBiz();
+    $('bizRows').querySelector(`[data-bname="${state.biz.length - 1}"]`).focus();
+  };
+  $('bizRows').addEventListener('input', e => {
+    const i = e.target.dataset.bname;
+    if (i === undefined) return;
+    state.biz[i].name = e.target.value; saveBiz();
+    const apis = new Set(apiLabels(readyRuns().map(r => r.run)));
+    const note = bizNote(state.biz[i], apis), el = $('bizRows').querySelector(`[data-bnote="${i}"]`);
+    el.textContent = note; el.hidden = !note;
+    e.target.classList.toggle('bad', note === 'Name is required');
+    renderOutput();
+  });
+  $('bizRows').addEventListener('change', e => {
+    const i = e.target.dataset.bapi;
+    if (i === undefined) return;
+    state.biz[i].api = e.target.value; saveBiz(); renderBiz(); renderOutput();
+    $('bizRows').querySelector(`[data-bapi="${i}"]`).focus();
+  });
+  $('bizRows').addEventListener('click', e => {
+    const b = e.target.closest('[data-bdel]');
+    if (!b) return;
+    state.biz.splice(Number(b.dataset.bdel), 1); saveBiz(); renderBiz(); renderOutput();
+    const next = $('bizRows').querySelector('[data-bname]');
+    (next || $('bizAdd')).focus();
+  });
 
   $('pickFiles').onclick = () => $('fileInput').click();
   $('pickFolder').onclick = () => $('folderInput').click();
