@@ -323,6 +323,9 @@ select option, select optgroup { background: var(--surface); color: var(--text);
 .tblock-h h3::before { content: ""; width: 7px; height: 7px; background: var(--accent); flex: none; }
 .tblock-h h3::after { content: ""; flex: 1; height: 1px; background: var(--sep); }
 .tblock-h .btn { height: 28px; font-size: var(--fs-2); }
+.tblock-h .stepper { height: 28px; }
+.tblock-h .stepper input { height: 26px; width: 40px; }
+.tblock-h .stepper .step { height: 26px; width: 28px; }
 .paper { display: inline-block; max-width: 100%; overflow-x: auto; background: #fff; padding: 12px; border-radius: var(--r-s); vertical-align: top; }
 .paper table { color: #000; }
 .copy-err { color: var(--err); font-size: var(--fs-2); }
@@ -672,12 +675,13 @@ __def("core/tables.js", function (exports, __req) {
 //                       (jmeter.reportgenerator.statistic_window, default 20000). The mean
 //                       always uses every sample (1.2.0)
 //
-// Exclusion (decided 2026-12-17, replaces the 2026-10-17 "removed" rule): an excluded error
-// is counted as passed. Total requests = passed + failed + excluded (every request), so
-// counts match JMeter; errors, error % and passed % use only the kept failures; throughput
-// uses every request. A failed transaction whose failing requests are all excluded is counted
-// as passed; if it also has a kept failure it stays failed. Counts are the same in both
-// times modes; only the times differ.
+// Exclusion (decided 2026-12-17): total requests = passed + failed + excluded (every request),
+// so counts match JMeter; errors, error % and passed % use only the kept failures; throughput
+// uses every request.
+// Per-label tables (2026-12-20): Passed = real successes only; Error = kept failures; an
+// excluded failure is in neither, so Passed + Error can be below Count (= every execution).
+// A failed transaction whose failing requests are all excluded is in neither column; if it
+// also has a kept failure it stays failed. Counts are the same in both times modes.
 const { percentile, naturalCompare, NUMBERED_LABEL } = __req("core/stats.js");
 
 const JMETER_PERCENTILE_WINDOW = 20000;
@@ -752,26 +756,27 @@ function runView(run, runId, opts) {
     errCounts.set(name, (errCounts.get(name) || 0) + 1);
   }
 
-  // Transactions: every execution counts; one that failed only through excluded requests
-  // counts as passed. Times: every row ('jmeter') or without those transactions ('kept').
+  // Transactions: Count = every execution; Passed = real successes; Error = kept failures.
+  // One that failed only through excluded requests is in neither column.
+  // Times: every row ('jmeter') or without those transactions ('kept').
   const byLabel = new Map();
-  let passedTx = 0;
+  let excludedTx = 0;
   for (let t = 0; t < nTx; t++) {
     const ok = tx.ok[t];
     const flipped = !ok && failChildren[t] > 0 && failExcluded[t] === failChildren[t];
-    if (flipped) passedTx++;
+    if (flipped) excludedTx++;
     const id = tx.label[t];
     let s = byLabel.get(id);
     if (!s) { s = { passed: 0, errors: 0, kept: [], all: [] }; byLabel.set(id, s); }
     s.all.push(tx.elapsed[t]);
-    if (ok || flipped) s.passed++; else s.errors++;
+    if (ok) s.passed++; else if (!flipped) s.errors++;
     if (!flipped) s.kept.push(tx.elapsed[t]);
   }
   const rows = [...byLabel.entries()].map(([id, s]) => ({
     label: run.labels[id],
     passed: s.passed,
     errors: s.errors,
-    count: s.passed + s.errors,
+    count: s.all.length,
     ...(jmeterTimes ? timeStats(s.all, windowOf(opts)) : timeStats(s.kept))
   })).sort((a, b) => naturalCompare(a.label, b.label));
 
@@ -791,7 +796,7 @@ function runView(run, runId, opts) {
     durationSec: duration,
     transactions: rows,
     errorRows,
-    passedTx,
+    excludedTx,
     excluded: [...excludedList.values()]
   };
 }
@@ -835,7 +840,8 @@ function defaultSetMinutes(runs) {
 // ---- breakdown (one row per API) -----------------------------------------------------
 // Every HTTP request label of one run after exclusions, slowest average first.
 // Times include failed samples, as in JMeter's HTML report statistics.
-// Excluded errors count as passed (as in computeTables). opts.timesMode as in computeTables:
+// Passed = real successes; Error = kept failures; excluded failures in neither (as in
+// computeTables); Count = every sample. opts.timesMode as in computeTables:
 // 'kept' (default) leaves the excluded samples out of the times; 'jmeter' uses every sample.
 function apiBreakdown(run, runId, opts = {}) {
   const excluded = opts.excluded || new Set();
@@ -849,11 +855,11 @@ function apiBreakdown(run, runId, opts = {}) {
     let s = by.get(id);
     if (!s) { s = { passed: 0, errors: 0, kept: [], all: [] }; by.set(id, s); }
     s.all.push(req.elapsed[i]);
-    if (ok || isExcluded) s.passed++; else s.errors++;
+    if (ok) s.passed++; else if (!isExcluded) s.errors++;
     if (!isExcluded) s.kept.push(req.elapsed[i]);
   }
   return [...by.entries()].map(([id, s]) => ({
-    label: run.labels[id], passed: s.passed, errors: s.errors, count: s.passed + s.errors,
+    label: run.labels[id], passed: s.passed, errors: s.errors, count: s.all.length,
     ...(jmeterTimes ? timeStats(s.all, windowOf(opts)) : timeStats(s.kept))
   })).sort((a, b) => b.art - a.art || naturalCompare(a.label, b.label));
 }
@@ -1066,6 +1072,12 @@ function headingHtml(text, style) {
   return `<p style="font-family:'${cleanFont(style.font)}', sans-serif;font-size:${Number(style.size) || 11}pt;font-weight:bold;margin:12pt 0 6pt 0">${esc(text)}</p>`;
 }
 
+// A bulleted list in the table font, for the report's Testing Time section (Word keeps it as a list).
+function listHtml(lines, style) {
+  const f = `font-family:'${cleanFont(style.font)}', sans-serif;font-size:${Number(style.size) || 11}pt`;
+  return `<ul style="${f};margin:0 0 0 18pt;padding:0">` + lines.map(l => `<li style="${f}">${esc(l)}</li>`).join('') + '</ul>';
+}
+
 function wrapClipboardHtml(inner) {
   return '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">' +
     '<head><meta charset="utf-8"></head><body>' + inner + '</body></html>';
@@ -1110,6 +1122,7 @@ exports.cleanFont = cleanFont;
 exports.cellStyle = cellStyle;
 exports.tableHtml = tableHtml;
 exports.headingHtml = headingHtml;
+exports.listHtml = listHtml;
 exports.wrapClipboardHtml = wrapClipboardHtml;
 exports.tableGrid = tableGrid;
 exports.tableTsv = tableTsv;
@@ -1889,9 +1902,9 @@ function runWindow(startMs, endMs) {
 }
 
 // ---- workbook --------------------------------------------------------------------------------
-// runs: [{ label, start, end, apis, errors, transactions, excluded, passedTx }] in display
+// runs: [{ label, start, end, apis, errors, transactions, excluded, excludedTx }] in display
 //   order, where label is "50 vUsers", apis comes from apiBreakdown(), errors from
-//   errorDetails(), and transactions, excluded and passedTx from the run's view.
+//   errorDetails(), and transactions, excluded and excludedTx from the run's view.
 // options: { style, transactions: boolean, detailCols, exclusions: boolean }
 // Returns { name, bytes, sheets }.
 function buildBreakdown(runs, { style, transactions = false, detailCols = DEFAULT_DETAIL_COLS, exclusions = false } = {}) {
@@ -1999,7 +2012,7 @@ function buildBreakdown(runs, { style, transactions = false, detailCols = DEFAUL
     const withExcluded = runs.filter(r => r.excluded && r.excluded.length);
     if (withExcluded.length) errorSheet(EXCLUDED_SHEET, withExcluded.map(r => ({
       ...r, groups: groupExcluded(r.excluded),
-      footer: [['Requests counted as passed', r.excluded.reduce((a, e) => a + e.count, 0)], ['Transactions counted as passed', r.passedTx || 0]]
+      footer: [['Requests excluded', r.excluded.reduce((a, e) => a + e.count, 0)], ['Transactions excluded', r.excludedTx || 0]]
     })));
   }
 
@@ -2134,7 +2147,7 @@ exports.LOGO = LOGO;
 });
 __def("ui/app.js", function (exports, __req) {
 const { computeTables, errorGroups, exclusionKey, defaultSetMinutes, apiBreakdown, errorDetails, apiPassed, apiLabels } = __req("core/tables.js");
-const { PRESETS, COLUMNS, DEFAULT_DETAIL_COLS, DEFAULT_MATRIX_COLS, summaryTable, matrixTable, detailTable, errorTable, tableHtml, tableTsv, headingHtml, fmt } = __req("core/table-html.js");
+const { PRESETS, COLUMNS, DEFAULT_DETAIL_COLS, DEFAULT_MATRIX_COLS, summaryTable, matrixTable, detailTable, errorTable, tableHtml, tableTsv, headingHtml, listHtml, fmt } = __req("core/table-html.js");
 const { parseInBackground, filesFromDrop, filesFromPicker, screen } = __req("ui/loader.js");
 const { copyRich } = __req("ui/clipboard.js");
 const { buildXlsx } = __req("core/xlsx.js");
@@ -2176,7 +2189,7 @@ const UI_KEY = 'tabular.ui.v1';
 function loadUi() { try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch { return {}; } }
 function saveUi() { try { localStorage.setItem(UI_KEY, JSON.stringify({ errColWidth: state.errColWidth })); } catch { /* ignore */ } }
 const PREFS_KEY = 'tabular.prefs.v1';
-const DEFAULT_PREFS = () => ({ durationMode: 'set', detailCols: [...DEFAULT_DETAIL_COLS], matrixCols: [...DEFAULT_MATRIX_COLS], breakdownTx: false, breakdownExcl: true, detailRows: 'all', topN: 10, timesMode: 'jmeter', excludedRow: true, pctWindow: 20000 });
+const DEFAULT_PREFS = () => ({ durationMode: 'set', detailCols: [...DEFAULT_DETAIL_COLS], matrixCols: [...DEFAULT_MATRIX_COLS], breakdownTx: false, breakdownExcl: true, detailRows: 'all', topN: 10, timesMode: 'jmeter', excludedRow: false, pctWindow: 20000 });
 const WINDOW_MAX = 100000000;
 const validWindow = n => Number.isInteger(n) && n >= 1 && n <= WINDOW_MAX;
 const TOP_MAX = 999;
@@ -2195,13 +2208,13 @@ function loadPrefs() {
       detailRows: p.detailRows === 'top' ? 'top' : 'all',
       topN: validTop(p.topN) ? p.topN : d.topN,
       timesMode: p.timesMode === 'kept' ? 'kept' : 'jmeter',
-      excludedRow: p.excludedRow !== false,
+      excludedRow: p.testDataRow === true, // own key since 2026-12-21: off by default
       pctWindow: validWindow(p.pctWindow) ? p.pctWindow : d.pctWindow
     };
   } catch { return d; }
 }
 function savePrefs() {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ durationMode: state.durationMode, detailCols: state.detailCols, matrixCols: state.matrixCols, breakdownTx: state.breakdownTx, breakdownExcl: state.breakdownExcl, detailRows: state.detailRows, topN: state.topN, timesMode: state.timesMode, excludedRow: state.excludedRow, pctWindow: state.pctWindow })); } catch { /* ignore */ }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ durationMode: state.durationMode, detailCols: state.detailCols, matrixCols: state.matrixCols, breakdownTx: state.breakdownTx, breakdownExcl: state.breakdownExcl, detailRows: state.detailRows, topN: state.topN, timesMode: state.timesMode, testDataRow: state.excludedRow, pctWindow: state.pctWindow })); } catch { /* ignore */ }
 }
 // Summary rows: [{ name, api }], remembered in this browser by API label.
 const BIZ_KEY = 'tabular.summaryRows.v1';
@@ -2255,8 +2268,24 @@ function runLabels(list) {
 }
 const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
 
+// "50 Virtual Users Test: 2:15 - 2:25 PM", as in the reports. Start = the run's first sample, cut
+// to the minute, in this computer's time zone (as JMeter's HTML report shows it when made on a
+// computer in the same zone); end = start + the shared run duration. Runs in display order.
+function timeLines(list, minutes) {
+  const hm = d => `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const ap = d => (d.getHours() < 12 ? 'AM' : 'PM');
+  return list.map(r => {
+    const a = new Date(Math.floor(r.run.start / 60000) * 60000);
+    const b = new Date(a.getTime() + minutes * 60000);
+    const t = ap(a) === ap(b) ? `${hm(a)} - ${hm(b)} ${ap(b)}` : `${hm(a)} ${ap(a)} - ${hm(b)} ${ap(b)}`;
+    return `${r.vUsers} Virtual Users Test: ${t}`;
+  });
+}
+
+// One duration for the Set throughput and the Test Time windows: 10 min unless changed;
+// changing it in either place changes both (decided 2026-12-21).
 function setMinutes(list) {
-  return state.setMinutes ?? (list.length ? defaultSetMinutes(list) : 10);
+  return state.setMinutes ?? 10;
 }
 
 function compute() {
@@ -2275,7 +2304,7 @@ function compute() {
   const top = state.detailRows === 'top' ? state.topN : null;
   result.views.forEach((v, i) => { if (v.transactions.length) tables.push(detailTable(v, labels[i], state.detailCols, top)); });
   result.views.forEach((v, i) => { const t = errorTable(v, labels[i], state.excludedRow); if (t) tables.push(t); });
-  return { list, labels, result, before, tables };
+  return { list, labels, result, before, tables, times: timeLines(list, setMinutes(list)) };
 }
 
 // ---- intake -------------------------------------------------------------------------------
@@ -2551,14 +2580,23 @@ function renderOutput() {
 // The control that had focus, as a selector that finds its replacement after a re-render.
 function focusKey(el) {
   if (!el || !$('out').contains(el)) return null;
-  for (const a of ['data-tcell', 'data-acell', 'data-trow', 'data-arow', 'data-expand', 'data-copy', 'data-grip', 'data-tall']) {
+  for (const a of ['data-tcell', 'data-acell', 'data-trow', 'data-arow', 'data-expand', 'data-copy', 'data-copytime', 'data-twin', 'data-twd', 'data-grip', 'data-tall']) {
     if (el.hasAttribute(a)) return el.getAttribute(a) ? `[${a}="${el.getAttribute(a)}"]` : `[${a}]`;
   }
   return null;
 }
 
 function tablesView() {
-  return current.tables.map((t, i) =>
+  const times = `<div class="tblock"><div class="tblock-h"><h3>Test Time</h3>` +
+    `<span class="copy-err" data-copyerr="time" hidden>Copy blocked by this browser</span>` +
+    `<div class="stepper" role="group" aria-label="Test window">` +
+    `<button type="button" class="step" data-twd="-1" aria-label="Decrease test window">${icon.minus(14)}</button>` +
+    `<input data-twin inputmode="numeric" autocomplete="off" aria-label="Test window in minutes" value="${setMinutes(current.list)}">` +
+    `<span class="unit mono">min</span>` +
+    `<button type="button" class="step" data-twd="1" aria-label="Increase test window">${icon.plus(14)}</button></div>` +
+    `<button type="button" class="btn ghost" data-copytime><span class="i">${icon.copy(14)}</span><span class="t">Copy</span></button></div>` +
+    `<div class="paper" tabindex="0" role="region" aria-label="Test Time">${listHtml(current.times, state.style).replace('<ul style="', '<ul style="color:#000;')}</div></div>`;
+  return times + current.tables.map((t, i) =>
     `<div class="tblock"><div class="tblock-h"><h3>${esc(t.title)}</h3>` +
     `<span class="copy-err" data-copyerr="${i}" hidden>Copy blocked by this browser</span>` +
     `<button type="button" class="btn ghost" data-copy="${i}"><span class="i">${icon.copy(14)}</span><span class="t">Copy</span></button></div>` +
@@ -2747,6 +2785,11 @@ async function copyOne(i, btn) {
   flash(btn, ok, document.querySelector(`[data-copyerr="${i}"]`));
 }
 
+async function copyTimes(btn) {
+  const ok = await copyRich(listHtml(current.times, state.style), current.times.join('\r\n'));
+  flash(btn, ok, document.querySelector('[data-copyerr="time"]'));
+}
+
 async function copyAll() {
   if (!current) return;
   const html = current.tables.map(t => headingHtml(t.title, state.style) + tableHtml(t, state.style)).join('');
@@ -2777,7 +2820,7 @@ function breakdownRuns() {
     label: current.labels[i], start: r.run.start, end: r.run.end,
     apis: apiBreakdown(r.run, r.id, opts), errors: errorDetails(r.run, r.id, opts),
     transactions: current.result.views[i].transactions,
-    excluded: current.result.views[i].excluded, passedTx: current.result.views[i].passedTx
+    excluded: current.result.views[i].excluded, excludedTx: current.result.views[i].excludedTx
   }));
 }
 function breakdownName() {
@@ -2936,6 +2979,20 @@ function wire() {
     if (!ok) { $('minErr').textContent = 'Whole minutes, 1 or more'; return; }
     state.setMinutes = n; renderOutput();
   };
+  // Test window field in the Test Time block: same value as Run duration.
+  $('out').addEventListener('input', e => {
+    if (!e.target.matches('[data-twin]')) return;
+    const v = e.target.value.replace(/\D/g, ''); e.target.value = v;
+    const n = parseInt(v, 10);
+    if (Number.isInteger(n) && n >= 1 && n <= 10080) {
+      state.setMinutes = n; renderThroughput(); renderOutput();
+      const f = $('out').querySelector('[data-twin]');
+      if (f) { f.value = v; f.focus({ preventScroll: true }); f.setSelectionRange(v.length, v.length); }
+    }
+  });
+  $('out').addEventListener('focusout', e => {
+    if (e.target.matches('[data-twin]')) e.target.value = setMinutes(readyRuns());
+  });
   minutes.oninput = () => { minutes.value = minutes.value.replace(/\D/g, ''); commitMinutes(parseInt(minutes.value, 10)); };
   minutes.onblur = () => { minutes.value = setMinutes(readyRuns()); minutes.classList.remove('bad'); $('minErr').hidden = true; };
   $('minStep').querySelectorAll('.step').forEach(b => {
@@ -3070,6 +3127,10 @@ function wire() {
   $('out').addEventListener('click', e => {
     const c = e.target.closest('[data-copy]');
     if (c) { copyOne(Number(c.dataset.copy), c); return; }
+    const ct = e.target.closest('[data-copytime]');
+    if (ct) { copyTimes(ct); return; }
+    const tw = e.target.closest('[data-twd]');
+    if (tw) { state.setMinutes = Math.max(1, setMinutes(readyRuns()) + Number(tw.dataset.twd)); renderThroughput(); renderOutput(); return; }
     const toggleKeys = keys => {
       const allOut = keys.every(k => state.excluded.has(k));
       keys.forEach(k => (allOut ? state.excluded.delete(k) : state.excluded.add(k)));
